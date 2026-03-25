@@ -1,7 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { METRICS, type MetricKey } from "@/components/UsageAllTimeChart";
 import {
   computeRateStatsWithBreakdown,
@@ -10,6 +10,7 @@ import {
   type UsageRow as OverlayUsageRow,
 } from "@/components/HourlyRateOverlay";
 import type { UsageRow } from "@/app/api/usage/route";
+import { useUsageData } from "@/hooks/useUsageData";
 
 const UsageAllTimeChart = dynamic(
   () => import("@/components/UsageAllTimeChart").then((m) => m.default),
@@ -23,47 +24,15 @@ const UsageEventsTable = dynamic(
 
 const REFRESH_INTERVAL_MS = 60_000;
 const DAY_OPTIONS = ["all", 1, 7, 14, 30] as const;
-/** When viewing 1d we still fetch this many days so the rate overlay can show "Past 7 days". */
-const OVERLAY_LOOKBACK_DAYS = 7;
+
+/** Positive → muted green; down more than 40% → muted red; else gray */
+function diffPercentColor(diff: number): string {
+  if (diff >= 0) return "text-emerald-600 dark:text-emerald-500";
+  if (diff <= -0.4) return "text-rose-600 dark:text-rose-500";
+  return "text-zinc-500 dark:text-zinc-400";
+}
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 type DayOption = (typeof DAY_OPTIONS)[number];
-
-interface CachedUsage {
-  events: UsageRow[];
-  fetchedAt: string | null;
-  source: "api" | "csv" | null;
-  label: string | null;
-  filename: string | null;
-  days: number | "all";
-}
-
-const CACHE_KEY_PREFIX = "cursor-usage-cache";
-
-function getCacheKey(days: number | "all") {
-  return `${CACHE_KEY_PREFIX}-${days}`;
-}
-
-function readCache(days: number | "all"): CachedUsage | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = localStorage.getItem(getCacheKey(days));
-    if (!raw) return null;
-    const data = JSON.parse(raw) as CachedUsage;
-    if (!Array.isArray(data.events)) return null;
-    return { ...data, days };
-  } catch {
-    return null;
-  }
-}
-
-function writeCache(payload: CachedUsage) {
-  if (typeof window === "undefined") return;
-  try {
-    localStorage.setItem(getCacheKey(payload.days), JSON.stringify(payload));
-  } catch {
-    // ignore quota / private mode
-  }
-}
 
 /** Placeholder so main area always renders and nav stays fluid */
 function MainSkeleton() {
@@ -81,111 +50,40 @@ function MainSkeleton() {
 }
 
 export default function Home() {
-  const [events, setEvents] = useState<UsageRow[]>([]);
-  const [fetchedAt, setFetchedAt] = useState<string | null>(null);
-  const [source, setSource] = useState<"api" | "csv" | null>(null);
-  const [label, setLabel] = useState<string | null>(null);
-  const [filename, setFilename] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [days, setDays] = useState<DayOption>(1);
   const [metric, setMetric] = useState<MetricKey>("totalTokens");
   const [selectedModels, setSelectedModels] = useState<Set<string>>(new Set());
   const [isCumulative, setIsCumulative] = useState(true);
   const [tableOpen, setTableOpen] = useState(false);
-  /** Deferred so modal shell + Close render first; table data loads in place without blocking nav */
+  const [dashboardOpen, setDashboardOpen] = useState(false);
   const [tableRows, setTableRows] = useState<UsageRow[]>([]);
   const [headerHover, setHeaderHover] = useState(false);
   const [tooltipPage, setTooltipPage] = useState(0);
   const TOOLTIP_PAGES = 3;
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastCycleStartRef = useRef(Date.now());
   const [refreshProgress, setRefreshProgress] = useState(0);
+
+  const {
+    events,
+    fetchedAt,
+    source,
+    label,
+    loading,
+    error,
+    fetchUsage,
+  } = useUsageData(days, { minRequestDays: 7 });
 
   const rateStats = useMemo(
     () => computeRateStatsWithBreakdown(events as OverlayUsageRow[]),
     [events]
   );
 
-  const fetchUsage = useCallback(
-    async (signal?: AbortSignal, backgroundRefresh = false) => {
-      if (!backgroundRefresh) setLoading(true);
-      if (!backgroundRefresh) setError(null);
-      try {
-        const requestDays =
-          days === "all" ? "all" : days === 1 ? OVERLAY_LOOKBACK_DAYS : days;
-        const res = await fetch(`/api/usage?days=${requestDays}`, {
-          signal,
-          cache: "no-store",
-        });
-        const json = await res.json();
-        if (!res.ok) {
-          if (!backgroundRefresh) setError(json.error ?? `HTTP ${res.status}`);
-          return;
-        }
-        const nextEvents = json.events ?? [];
-        const nextFetchedAt = json.fetchedAt ?? null;
-        const nextSource = json.source ?? null;
-        const nextLabel = json.label ?? null;
-        const nextFilename = json.filename ?? null;
-        setEvents(nextEvents);
-        setFetchedAt(nextFetchedAt);
-        setSource(nextSource);
-        setLabel(nextLabel);
-        setFilename(nextFilename);
-        writeCache({
-          events: nextEvents,
-          fetchedAt: nextFetchedAt,
-          source: nextSource,
-          label: nextLabel,
-          filename: nextFilename,
-          days,
-        });
-      } catch (err) {
-        if ((err as Error).name !== "AbortError") {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      } finally {
-        setLoading(false);
-      }
-    },
-    [days]
-  );
-
+  // Track refresh cycle for progress ring
   useEffect(() => {
-    const cached = readCache(days);
-    if (cached && cached.events.length > 0) {
-      setEvents(cached.events);
-      setFetchedAt(cached.fetchedAt);
-      setSource(cached.source);
-      setLabel(cached.label);
-      setFilename(cached.filename);
-      setLoading(false);
-      setError(null);
-    }
-  }, [days]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const cached = readCache(days);
-    const backgroundRefresh = !!(cached && cached.events.length > 0);
     lastCycleStartRef.current = Date.now();
     setRefreshProgress(0);
-    fetchUsage(controller.signal, backgroundRefresh);
+  }, [events]);
 
-    timerRef.current = setInterval(() => {
-      lastCycleStartRef.current = Date.now();
-      setRefreshProgress(0);
-      fetchUsage(undefined, true);
-    }, REFRESH_INTERVAL_MS);
-
-    return () => {
-      controller.abort();
-      if (timerRef.current) clearInterval(timerRef.current);
-    };
-  }, [fetchUsage]);
-
-  // Update refresh progress so the circle reflects time until next 60s poll
   useEffect(() => {
     const tick = setInterval(() => {
       const elapsed = Date.now() - lastCycleStartRef.current;
@@ -202,6 +100,15 @@ export default function Home() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [tableOpen]);
+
+  useEffect(() => {
+    if (!dashboardOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDashboardOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dashboardOpen]);
 
   // When viewing 1d we still have 7 days in memory for the overlay; chart/table show only last 24h
   const eventsForChartAndTable = useMemo(() => {
@@ -274,7 +181,7 @@ export default function Home() {
                 "Loading…"
               ) : source === "api" ? ( // live only; legacy cache may have source "csv" but we don't show CSV badge
                 <>
-                  <span className="mr-1 inline-block rounded-full bg-green-500 px-1.5 py-0.5 text-[10px] font-medium text-white sm:text-xs">
+                  <span className="mr-1 inline-block rounded-full bg-zinc-500 px-1.5 py-0.5 text-[10px] font-medium text-white sm:text-xs">
                     Live
                   </span>
                   {label && <span className="text-zinc-400">{label}</span>}
@@ -339,7 +246,7 @@ export default function Home() {
                         <div className="text-[10px] font-medium uppercase text-zinc-400 dark:text-zinc-500">
                           Past 24h
                         </div>
-                        <div className="font-mono text-zinc-900 dark:text-zinc-100">
+                        <div className="font-mono text-zinc-500 dark:text-zinc-400">
                           {formatRate(rateStats.past24h.promptsPerHour)} prompts/hr ·{" "}
                           {formatNum(rateStats.past24h.tokensPerHour)} tokens/hr
                         </div>
@@ -352,7 +259,7 @@ export default function Home() {
                         <div className="text-[10px] font-medium uppercase text-zinc-400 dark:text-zinc-500">
                           Past 7 days
                         </div>
-                        <div className="font-mono text-zinc-900 dark:text-zinc-100">
+                        <div className="font-mono text-zinc-500 dark:text-zinc-400">
                           {formatRate(rateStats.past7d.promptsPerHour)} prompts/hr ·{" "}
                           {formatNum(rateStats.past7d.tokensPerHour)} tokens/hr
                         </div>
@@ -368,13 +275,7 @@ export default function Home() {
                             1h vs 24h avg:{" "}
                           </span>
                           {rateStats.diff1hVs24h.prompts !== null && (
-                            <span
-                              className={
-                                rateStats.diff1hVs24h.prompts >= 0
-                                  ? "text-emerald-600 dark:text-emerald-400"
-                                  : "text-rose-600 dark:text-rose-400"
-                              }
-                            >
+                            <span className={diffPercentColor(rateStats.diff1hVs24h.prompts)}>
                               {rateStats.diff1hVs24h.prompts >= 0 ? "+" : ""}
                               {(rateStats.diff1hVs24h.prompts * 100).toFixed(0)}% prompts
                             </span>
@@ -384,13 +285,7 @@ export default function Home() {
                             <span className="text-zinc-400 dark:text-zinc-500"> · </span>
                           )}
                           {rateStats.diff1hVs24h.tokens !== null && (
-                            <span
-                              className={
-                                rateStats.diff1hVs24h.tokens >= 0
-                                  ? "text-emerald-600 dark:text-emerald-400"
-                                  : "text-rose-600 dark:text-rose-400"
-                              }
-                            >
+                            <span className={diffPercentColor(rateStats.diff1hVs24h.tokens)}>
                               {rateStats.diff1hVs24h.tokens >= 0 ? "+" : ""}
                               {(rateStats.diff1hVs24h.tokens * 100).toFixed(0)}% tokens
                             </span>
@@ -404,13 +299,7 @@ export default function Home() {
                             1h vs 7d avg:{" "}
                           </span>
                           {rateStats.diff1hVs7d.prompts !== null && (
-                            <span
-                              className={
-                                rateStats.diff1hVs7d.prompts >= 0
-                                  ? "text-emerald-600 dark:text-emerald-400"
-                                  : "text-rose-600 dark:text-rose-400"
-                              }
-                            >
+                            <span className={diffPercentColor(rateStats.diff1hVs7d.prompts)}>
                               {rateStats.diff1hVs7d.prompts >= 0 ? "+" : ""}
                               {(rateStats.diff1hVs7d.prompts * 100).toFixed(0)}% prompts
                             </span>
@@ -420,13 +309,7 @@ export default function Home() {
                             <span className="text-zinc-400 dark:text-zinc-500"> · </span>
                           )}
                           {rateStats.diff1hVs7d.tokens !== null && (
-                            <span
-                              className={
-                                rateStats.diff1hVs7d.tokens >= 0
-                                  ? "text-emerald-600 dark:text-emerald-400"
-                                  : "text-rose-600 dark:text-rose-400"
-                              }
-                            >
+                            <span className={diffPercentColor(rateStats.diff1hVs7d.tokens)}>
                               {rateStats.diff1hVs7d.tokens >= 0 ? "+" : ""}
                               {(rateStats.diff1hVs7d.tokens * 100).toFixed(0)}% tokens
                             </span>
@@ -584,6 +467,20 @@ export default function Home() {
               <span className="hidden sm:inline">{loading ? "Loading…" : "Refresh"}</span>
             </button>
             <button
+              type="button"
+              onClick={() => setDashboardOpen(true)}
+              className="flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-100 px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 sm:text-sm"
+              aria-label="Open dashboard"
+            >
+              <svg className="h-3.5 w-3.5 sm:h-4 sm:w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <rect x="3" y="3" width="7" height="9" rx="1" />
+                <rect x="14" y="3" width="7" height="5" rx="1" />
+                <rect x="14" y="12" width="7" height="9" rx="1" />
+                <rect x="3" y="16" width="7" height="5" rx="1" />
+              </svg>
+              Dashboard
+            </button>
+            <button
               onClick={() => setTableOpen(true)}
               className="flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-100 px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 sm:text-sm"
               aria-label="Open events table"
@@ -684,6 +581,161 @@ export default function Home() {
           No usage events found for the selected period.
         </div>
       ) : null}
+
+      {/* Dashboard modal — fullscreen rate stats display */}
+      {dashboardOpen && (
+        <div
+          className="fixed inset-0 z-50 flex h-[100dvh] max-h-[100dvh] flex-col overflow-hidden bg-zinc-950"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="dashboard-modal-title"
+        >
+          <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 px-3 py-1.5">
+            <h2 id="dashboard-modal-title" className="text-sm font-semibold text-zinc-50">
+              Usage Dashboard
+            </h2>
+            <button
+              onClick={() => setDashboardOpen(false)}
+              className="rounded border border-zinc-700 px-2 py-1 text-xs font-medium text-zinc-300 transition-colors hover:bg-zinc-800"
+              aria-label="Close dashboard"
+            >
+              Close <span className="ml-1 text-[10px] text-zinc-500">Esc</span>
+            </button>
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col gap-2 p-2 sm:p-3">
+            <div className="grid min-h-0 flex-1 gap-2 sm:gap-3 md:grid-cols-3">
+              {/* Past 1h card */}
+              <div className="relative flex min-h-0 flex-col rounded-lg border border-zinc-800 bg-zinc-900 p-3 sm:p-4">
+                {(rateStats.diff1hVs24h.prompts !== null || rateStats.diff1hVs24h.tokens !== null || rateStats.diff1hVs7d.prompts !== null || rateStats.diff1hVs7d.tokens !== null) && (
+                  <div className="absolute right-2 top-2 text-right text-[10px] tabular-nums">
+                    {(rateStats.diff1hVs24h.prompts !== null || rateStats.diff1hVs24h.tokens !== null) && (
+                      <div className="mb-1">
+                        <div className="text-zinc-500">vs 24h avg</div>
+                        <div className="space-y-0.5">
+                          {rateStats.diff1hVs24h.prompts !== null && (
+                            <div className={diffPercentColor(rateStats.diff1hVs24h.prompts)}>
+                              {rateStats.diff1hVs24h.prompts >= 0 ? "+" : ""}
+                              {(rateStats.diff1hVs24h.prompts * 100).toFixed(0)}% prompts
+                            </div>
+                          )}
+                          {rateStats.diff1hVs24h.tokens !== null && (
+                            <div className={diffPercentColor(rateStats.diff1hVs24h.tokens)}>
+                              {rateStats.diff1hVs24h.tokens >= 0 ? "+" : ""}
+                              {(rateStats.diff1hVs24h.tokens * 100).toFixed(0)}% tokens
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    {(rateStats.diff1hVs7d.prompts !== null || rateStats.diff1hVs7d.tokens !== null) && (
+                      <div>
+                        <div className="text-zinc-500">vs 7d avg</div>
+                        <div className="space-y-0.5">
+                          {rateStats.diff1hVs7d.prompts !== null && (
+                            <div className={diffPercentColor(rateStats.diff1hVs7d.prompts)}>
+                              {rateStats.diff1hVs7d.prompts >= 0 ? "+" : ""}
+                              {(rateStats.diff1hVs7d.prompts * 100).toFixed(0)}% prompts
+                            </div>
+                          )}
+                          {rateStats.diff1hVs7d.tokens !== null && (
+                            <div className={diffPercentColor(rateStats.diff1hVs7d.tokens)}>
+                              {rateStats.diff1hVs7d.tokens >= 0 ? "+" : ""}
+                              {(rateStats.diff1hVs7d.tokens * 100).toFixed(0)}% tokens
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div className="mb-0.5 text-[10px] font-semibold uppercase tracking-widest text-zinc-500">Past 1 Hour</div>
+                <div className="mb-2 text-[9px] text-zinc-600">last 60 minutes</div>
+                <div className="space-y-2">
+                  <div>
+                    <div className="text-2xl font-bold tabular-nums text-zinc-50 sm:text-3xl">
+                      {formatRate(rateStats.past1h.promptsPerHour)}
+                    </div>
+                    <div className="text-xs text-zinc-400">prompts / hr</div>
+                  </div>
+                  <div>
+                    <div className="text-2xl font-bold tabular-nums text-zinc-50 sm:text-3xl">
+                      {formatNum(rateStats.past1h.tokensPerHour)}
+                    </div>
+                    <div className="text-xs text-zinc-400">tokens / hr</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Past 24h card — gray card and content */}
+              <div className="flex min-h-0 flex-col rounded-lg border border-zinc-800 bg-zinc-900/70 p-3 sm:p-4 text-zinc-500">
+                <div className="mb-0.5 text-[10px] font-semibold uppercase tracking-widest text-zinc-500">Past 24 Hours</div>
+                <div className="mb-2 text-[9px] text-zinc-600">
+                  {rateStats.past24h.activeHours} active hr{rateStats.past24h.activeHours !== 1 ? "s" : ""}
+                </div>
+                <div className="space-y-2">
+                  <div>
+                    <div className="text-2xl font-bold tabular-nums text-zinc-500 sm:text-3xl">
+                      {formatRate(rateStats.past24h.promptsPerHour)}
+                    </div>
+                    <div className="text-xs text-zinc-600">prompts / hr</div>
+                  </div>
+                  <div>
+                    <div className="text-2xl font-bold tabular-nums text-zinc-500 sm:text-3xl">
+                      {formatNum(rateStats.past24h.tokensPerHour)}
+                    </div>
+                    <div className="text-xs text-zinc-600">tokens / hr</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Past 7d card — gray card and content */}
+              <div className="flex min-h-0 flex-col rounded-lg border border-zinc-800 bg-zinc-900/70 p-3 sm:p-4 text-zinc-500">
+                <div className="mb-0.5 text-[10px] font-semibold uppercase tracking-widest text-zinc-500">Past 7 Days</div>
+                <div className="mb-2 text-[9px] text-zinc-600">
+                  {rateStats.past7d.activeHours} active hr{rateStats.past7d.activeHours !== 1 ? "s" : ""}
+                </div>
+                <div className="space-y-2">
+                  <div>
+                    <div className="text-2xl font-bold tabular-nums text-zinc-500 sm:text-3xl">
+                      {formatRate(rateStats.past7d.promptsPerHour)}
+                    </div>
+                    <div className="text-xs text-zinc-600">prompts / hr</div>
+                  </div>
+                  <div>
+                    <div className="text-2xl font-bold tabular-nums text-zinc-500 sm:text-3xl">
+                      {formatNum(rateStats.past7d.tokensPerHour)}
+                    </div>
+                    <div className="text-xs text-zinc-600">tokens / hr</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* All-time summary row */}
+            <div className="shrink-0 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 sm:px-4 sm:py-3">
+              <div className="flex flex-wrap items-center justify-center gap-6 font-mono text-zinc-100">
+                <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500">
+                  {days === "all" ? "All Time" : `${days}d`}
+                </div>
+                <div className="flex items-baseline gap-1">
+                  <span className="text-lg font-bold tabular-nums sm:text-xl">{allTimePrompts.toLocaleString()}</span>
+                  <span className="text-xs text-zinc-400">prompts</span>
+                </div>
+                <div className="flex items-baseline gap-1">
+                  <span className="text-lg font-bold tabular-nums sm:text-xl">{allTimeTokens.toLocaleString()}</span>
+                  <span className="text-xs text-zinc-400">tokens</span>
+                </div>
+                {uniqueModels.length > 0 && (
+                  <div className="flex items-baseline gap-1">
+                    <span className="text-lg font-bold tabular-nums sm:text-xl">{uniqueModels.length}</span>
+                    <span className="text-xs text-zinc-400">model{uniqueModels.length !== 1 ? "s" : ""}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Table modal — opens immediately; data loads in place so Escape/Close always work */}
       {tableOpen && (

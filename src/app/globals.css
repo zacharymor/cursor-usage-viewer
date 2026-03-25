@@ -3,6 +3,8 @@
 :root {
   --background: #ffffff;
   --foreground: #171717;
+  --min-app-width: 480px;
+  --min-app-height: 480px;
 }
 
 @theme inline {
@@ -17,6 +19,12 @@
     --background: #0a0a0a;
     --foreground: #ededed;
   }
+}
+
+html,
+body {
+  min-width: var(--min-app-width);
+  min-height: var(--min-app-height);
 }
 
 body {
